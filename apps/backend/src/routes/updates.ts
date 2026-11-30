@@ -247,7 +247,8 @@ interface BackendDownloadRequestBody {
 
 /**
  * Downloads the backend tarball and overlays it into the app Resources directory.
- * Preserves the installed `node` binary and `node-src/node_modules` (Prisma engine).
+ * Updates the backend bundle, Prisma migrations, and generated Prisma client JS/schema
+ * metadata while preserving the installed `node` binary and native Prisma query engine.
  */
 export function updatesDownloadBackendHandler(): RequestHandler {
   return async (req, res) => {
@@ -320,7 +321,8 @@ export function updatesDownloadBackendHandler(): RequestHandler {
       }
 
       // Overlay the archive over the app Resources dir. tar only writes archived
-      // paths (node-src/, resources/), so node_modules and the node binary survive.
+      // paths (node-src/, resources/), so the installed node binary, @prisma/client
+      // runtime, and platform-specific Prisma native query engine (*.node) survive.
       await execFileAsync('tar', ['-xzf', tarballPath, '-C', targetDir]);
 
       writeEvent({ type: 'progress', loaded, total: total ?? loaded, phase: 'writing' });

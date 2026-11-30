@@ -189,7 +189,32 @@ function ensureEngines(destDir, targets, type, searchPaths = getEngineSearchPath
   return ok;
 }
 
-function findGeneratedClient() {
+const GENERATED_CLIENT_UPDATE_SKIP_PATTERNS = [/\.node$/i, /\.map$/i, /\.d\.m?ts$/i, /\.wasm$/i];
+
+export function isGeneratedClientUpdateFile(fileName) {
+  if (GENERATED_CLIENT_UPDATE_SKIP_PATTERNS.some(rx => rx.test(fileName))) {
+    return false;
+  }
+  const isEngine = [QUERY_ENGINE_PATTERNS, SCHEMA_ENGINE_PATTERNS].some(group =>
+    Object.values(group).some(patterns => patterns?.some(rx => rx.test(fileName)))
+  );
+  return !isEngine;
+}
+
+export function copyGeneratedClientRuntimeFiles(srcDir, destDir) {
+  ensureDir(destDir);
+  for (const entry of fs.readdirSync(srcDir, { withFileTypes: true })) {
+    const srcPath = path.join(srcDir, entry.name);
+    const destPath = path.join(destDir, entry.name);
+    if (entry.isDirectory()) {
+      copyGeneratedClientRuntimeFiles(srcPath, destPath);
+    } else if (isGeneratedClientUpdateFile(entry.name)) {
+      fs.copyFileSync(srcPath, destPath);
+    }
+  }
+}
+
+export function findGeneratedClient() {
   const clientPkg = resolvePackage('@prisma/client');
   const candidates = [
     path.join(backendDir(), 'node_modules', '.prisma', 'client'),

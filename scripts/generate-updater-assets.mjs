@@ -19,7 +19,8 @@
 import { execFileSync } from 'child_process';
 import fs from 'fs';
 import path from 'path';
-import { fileURLToPath } from 'url';
+import { fileURLToPath, pathToFileURL } from 'url';
+import { copyGeneratedClientRuntimeFiles, findGeneratedClient } from './lib/prisma.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const root = path.resolve(__dirname, '..');
@@ -107,28 +108,73 @@ function findResourcesNeu(explicitPath, neuConfig) {
   );
 }
 
-function copyDir(src, dest) {
+function copyDir(src, dest, filter = null) {
   fs.mkdirSync(dest, { recursive: true });
   for (const entry of fs.readdirSync(src, { withFileTypes: true })) {
+    if (filter && !filter(entry)) {
+      continue;
+    }
     const srcPath = path.join(src, entry.name);
     const destPath = path.join(dest, entry.name);
     if (entry.isDirectory()) {
-      copyDir(srcPath, destPath);
+      copyDir(srcPath, destPath, filter);
     } else {
       fs.copyFileSync(srcPath, destPath);
     }
   }
 }
 
+function normalizePrismaSchema(schemaContent) {
+  return schemaContent
+    .replace(/\/\/[^\n]*/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function isPrismaSourceEntry(entry) {
+  if (entry.isDirectory()) return true;
+  return !/\.db(?:-(?:wal|shm|journal))?$/i.test(entry.name);
+}
+
+function assertFreshGeneratedPrismaClient(generatedClientDir, prismaDir) {
+  if (!generatedClientDir || !fs.existsSync(generatedClientDir)) {
+    throw new Error(
+      'Generated Prisma client (.prisma/client) not found.\nRun "pnpm --filter @app/backend prisma:generate" before generating updater assets.'
+    );
+  }
+
+  const generatedIndex = path.join(generatedClientDir, 'index.js');
+  const generatedSchemaPath = path.join(generatedClientDir, 'schema.prisma');
+  const sourceSchemaPath = path.join(prismaDir, 'schema.prisma');
+
+  if (!fs.existsSync(generatedIndex) || !fs.existsSync(generatedSchemaPath)) {
+    throw new Error(
+      `Generated Prisma client in ${generatedClientDir} is incomplete.\nRun "pnpm --filter @app/backend prisma:generate" before generating updater assets.`
+    );
+  }
+
+  const sourceSchema = normalizePrismaSchema(fs.readFileSync(sourceSchemaPath, 'utf8'));
+  const generatedSchema = normalizePrismaSchema(fs.readFileSync(generatedSchemaPath, 'utf8'));
+  if (sourceSchema !== generatedSchema) {
+    throw new Error(
+      `Generated Prisma client (${generatedSchemaPath}) does not match ${sourceSchemaPath}.\nRun "pnpm --filter @app/backend prisma:generate" before generating updater assets.`
+    );
+  }
+}
+
 /**
  * Packages the platform-independent backend runtime (bundle, skills, prisma schema,
- * build-meta) for in-app updates. The bundled `node` binary and Prisma native
- * engine stay from the installed app.
+ * generated Prisma client JS/schema metadata, build-meta) for in-app updates.
+ * The bundled `node` binary, `@prisma/client/runtime`, and platform-specific Prisma
+ * native query engine (`*.node`) stay from the installed app (upgrading the
+ * `@prisma/client` package version still requires `--requires-installer`).
  */
-function buildBackendTarball(outDir, version) {
-  const nodeSrcDist = path.join(root, 'resources', 'node-src', 'dist');
-  const nodeSrcSkills = path.join(root, 'resources', 'node-src', 'skills');
-  const prismaDir = path.join(root, 'apps', 'backend', 'prisma');
+export function buildBackendTarball(outDir, version, paths = {}) {
+  const nodeSrcDist = paths.nodeSrcDist || path.join(root, 'resources', 'node-src', 'dist');
+  const nodeSrcSkills = paths.nodeSrcSkills || path.join(root, 'resources', 'node-src', 'skills');
+  const nodeSrcCli = paths.nodeSrcCli || path.join(root, 'resources', 'node-src', 'cli');
+  const prismaDir = paths.prismaDir || path.join(root, 'apps', 'backend', 'prisma');
+  const generatedClientDir = paths.generatedClientDir ?? findGeneratedClient();
 
   if (!fs.existsSync(nodeSrcDist)) {
     throw new Error(
@@ -138,6 +184,7 @@ function buildBackendTarball(outDir, version) {
   if (!fs.existsSync(prismaDir)) {
     throw new Error(`Backend update asset missing: ${prismaDir}`);
   }
+  assertFreshGeneratedPrismaClient(generatedClientDir, prismaDir);
 
   const stagingRoot = path.join(outDir, '.backend-staging');
   fs.rmSync(stagingRoot, { recursive: true, force: true });
@@ -147,11 +194,21 @@ function buildBackendTarball(outDir, version) {
   if (fs.existsSync(nodeSrcSkills)) {
     copyDir(nodeSrcSkills, path.join(stagingRoot, 'node-src', 'skills'));
   }
-  const nodeSrcCli = path.join(root, 'resources', 'node-src', 'cli');
   if (fs.existsSync(nodeSrcCli)) {
     copyDir(nodeSrcCli, path.join(stagingRoot, 'node-src', 'cli'));
   }
-  copyDir(prismaDir, path.join(stagingRoot, 'node-src', 'prisma'));
+  copyDir(prismaDir, path.join(stagingRoot, 'node-src', 'prisma'), isPrismaSourceEntry);
+
+  // Overlay the regenerated Prisma client metadata/JS in both standard locations
+  // without including platform-specific native query engine binaries (*.node).
+  copyGeneratedClientRuntimeFiles(
+    generatedClientDir,
+    path.join(stagingRoot, 'node-src', 'node_modules', '.prisma', 'client')
+  );
+  copyGeneratedClientRuntimeFiles(
+    generatedClientDir,
+    path.join(stagingRoot, 'node-src', 'node_modules', '@prisma', 'client', '.prisma', 'client')
+  );
 
   // Generate build-meta.json from the validated release version rather than
   // relying on resources/build-meta.json, which the renderer build wipes when it
@@ -170,6 +227,7 @@ function buildBackendTarball(outDir, version) {
   const tarballPath = path.join(outDir, BACKEND_ASSET_NAME);
   execFileSync('tar', ['-czf', tarballPath, '-C', stagingRoot, 'node-src', 'resources'], {
     stdio: 'inherit',
+    env: { ...process.env, COPYFILE_DISABLE: '1' },
   });
   fs.rmSync(stagingRoot, { recursive: true, force: true });
 
@@ -240,4 +298,8 @@ function main() {
   console.log(`  backendURL: ${backendURL}`);
 }
 
-main();
+const isDirectRun =
+  Boolean(process.argv[1]) && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href;
+if (isDirectRun) {
+  main();
+}
