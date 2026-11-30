@@ -283,33 +283,87 @@ async function getAppliedMigration(
   return rows[0] ?? null;
 }
 
+function isPragmaForeignKeysOff(statement: string): boolean {
+  const normalized = stripLeadingSqlComments(statement);
+  return /^PRAGMA\s+foreign_keys\s*=\s*(?:OFF|0|FALSE|NO)\b/i.test(normalized);
+}
+
+function isPragmaForeignKeysOn(statement: string): boolean {
+  const normalized = stripLeadingSqlComments(statement);
+  return /^PRAGMA\s+foreign_keys\s*=\s*(?:ON|1|TRUE|YES)\b/i.test(normalized);
+}
+
+async function getForeignKeysEnabled(prisma: PrismaClient): Promise<boolean> {
+  const rows =
+    await prisma.$queryRawUnsafe<Array<{ foreign_keys: number | bigint }>>('PRAGMA foreign_keys');
+  return Number(rows[0]?.foreign_keys ?? 0) !== 0;
+}
+
 async function executeMigrationSql(prisma: PrismaClient, sql: string): Promise<number> {
   const statements = splitSqlStatements(sql);
   if (!statements.length) return 0;
 
+  // SQLite ignores `PRAGMA foreign_keys = OFF` inside a transaction (BEGIN...COMMIT).
+  // Prisma's `-- RedefineTables` migrations emit `PRAGMA foreign_keys=OFF; ... DROP TABLE ...`
+  // so child rows with ON DELETE CASCADE / SET NULL are not wiped when recreating a table.
+  // Toggle foreign_keys OUTSIDE the transaction and verify it took effect before running DDL.
+  const disablesForeignKeys = statements.some(isPragmaForeignKeysOff);
+  const previousForeignKeysState = disablesForeignKeys ? await getForeignKeysEnabled(prisma) : null;
+
   let processedStatements = 0;
-  await prisma.$executeRawUnsafe('BEGIN');
+
+  if (disablesForeignKeys) {
+    await prisma.$executeRawUnsafe('PRAGMA foreign_keys = OFF');
+  }
+
   try {
-    for (const statement of statements) {
-      const createdObject = parseCreatedSqliteObject(statement);
-      if (createdObject && (await sqliteObjectExists(prisma, createdObject))) {
-        processedStatements++;
-        continue;
+    await prisma.$executeRawUnsafe('BEGIN');
+    try {
+      if (disablesForeignKeys && (await getForeignKeysEnabled(prisma))) {
+        throw new Error(
+          'Refusing to execute table-redefinition migration while SQLite PRAGMA foreign_keys is still ON'
+        );
       }
 
-      try {
-        await prisma.$executeRawUnsafe(statement);
-      } catch (error) {
-        if (!isIgnorableSqliteExistsError(statement, error)) {
-          throw error;
+      for (const statement of statements) {
+        if (
+          disablesForeignKeys &&
+          (isPragmaForeignKeysOff(statement) || isPragmaForeignKeysOn(statement))
+        ) {
+          processedStatements++;
+          continue;
         }
+
+        const createdObject = parseCreatedSqliteObject(statement);
+        if (createdObject && (await sqliteObjectExists(prisma, createdObject))) {
+          processedStatements++;
+          continue;
+        }
+
+        try {
+          await prisma.$executeRawUnsafe(statement);
+        } catch (error) {
+          if (!isIgnorableSqliteExistsError(statement, error)) {
+            throw error;
+          }
+        }
+        processedStatements++;
       }
-      processedStatements++;
+      await prisma.$executeRawUnsafe('COMMIT');
+    } catch (error) {
+      try {
+        await prisma.$executeRawUnsafe('ROLLBACK');
+      } catch {
+        // Ignore rollback errors so the original migration error is preserved
+      }
+      throw error;
     }
-    await prisma.$executeRawUnsafe('COMMIT');
-  } catch (error) {
-    await prisma.$executeRawUnsafe('ROLLBACK');
-    throw error;
+  } finally {
+    if (disablesForeignKeys) {
+      await prisma.$executeRawUnsafe(
+        `PRAGMA foreign_keys = ${previousForeignKeysState ? 'ON' : 'OFF'}`
+      );
+    }
   }
 
   return processedStatements;
